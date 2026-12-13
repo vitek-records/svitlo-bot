@@ -1,0 +1,8 @@
+secret.ini
+addresses.ini
+state.json
+state.json.tmp
+cloud_state.json
+cloud_state.json.tmp
+svitlo.log
+__pycache__/

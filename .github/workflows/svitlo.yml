@@ -1,0 +1,50 @@
+name: svitlo
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"     # кожні 5 хв (GitHub інколи запізнюється на кілька хвилин)
+  workflow_dispatch:           # ручний запуск кнопкою Run workflow
+
+concurrency:
+  group: svitlo
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      STATE_KEY: ${{ secrets.STATE_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # Стан (адреси, черги, графіки) зберігається в репозиторії лише зашифрованим
+      - name: Розшифрувати стан
+        run: |
+          if [ -f state.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -in state.enc -out cloud_state.json -pass env:STATE_KEY
+            cp cloud_state.json "$RUNNER_TEMP/before.json"
+          fi
+
+      - name: Перевірка сайтів
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          ADDRESSES: ${{ secrets.ADDRESSES }}
+          STATE_FILE: cloud_state.json
+          TZ: Europe/Kyiv
+        run: python3 svitlo.py --once
+
+      - name: Зберегти стан
+        if: always()
+        run: |
+          [ -f cloud_state.json ] || exit 0
+          if cmp -s cloud_state.json "$RUNNER_TEMP/before.json"; then exit 0; fi
+          openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -in cloud_state.json -out state.enc -pass env:STATE_KEY
+          git config user.name "svitlo-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.enc
+          git commit -m "стан" && git push
