@@ -11,6 +11,7 @@
   py svitlo.py --once     — одна перевірка і вихід (для Планувальника / GitHub)
   py svitlo.py --test     — надіслати пробне повідомлення в Telegram
   py svitlo.py --reset    — забути все збережене (наступна перевірка = як перша)
+  py svitlo.py --once --dry — перевірка без відправки (друкує на екран)
 
 Тільки стандартна бібліотека Python 3.9+, нічого ставити не треба.
 """
@@ -43,9 +44,11 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (svitlo-monitor)",
 
 FAIL_ALERT_AFTER = 3          # скільки невдалих перевірок поспіль до попередження
 REPAIR_DAYS_AHEAD = 45        # на скільки днів уперед дивитись ремонти
+LATE_OK = dt.timedelta(minutes=10)   # нагадування «О 14:00…» ще доречне до 14:10
 TYPE_NAMES = {"PLAN": "🔧 Планове відключення",
               "AVARIYA": "⚡ Аварійне відключення",
               "GAO": "Графік відключень"}
+DRY = False                   # --dry: нічого не слати, лише друкувати
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -53,7 +56,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 # ---------------------------------------------------------------- утиліти
 def log(msg):
-    line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}"
+    line = f"{dt.datetime.now(KYIV):%Y-%m-%d %H:%M:%S}  {msg}"
     print(line)
     try:
         with open(LOG, "a", encoding="utf-8") as f:
@@ -65,6 +68,14 @@ def log(msg):
                 f.writelines(tail)
     except OSError:
         pass
+
+
+def now_kyiv():
+    """Поточний час. Для перевірок можна підмінити: SVITLO_NOW=2026-12-14T13:50"""
+    fake = os.environ.get("SVITLO_NOW")
+    if fake:
+        return dt.datetime.fromisoformat(fake).replace(tzinfo=KYIV)
+    return dt.datetime.now(KYIV)
 
 
 def http(url, data=None, timeout=30):
@@ -93,6 +104,10 @@ def fmt_dt(d):
     return f"{d:%d.%m} {d:%H:%M}"
 
 
+def hm(d):
+    return f"{d:%H:%M}"
+
+
 def norm(s):
     return " ".join(str(s).lower().replace("’", "'").replace("ʼ", "'").split())
 
@@ -113,6 +128,23 @@ def find_one(items, key, wanted, what):
 
 
 # ---------------------------------------------------------------- налаштування
+def parse_quiet(s):
+    """'22:00-08:00' -> (time(22,0), time(8,0)); порожньо/ні -> None"""
+    s = (s or "").strip().lower()
+    if not s or s in ("ні", "нема", "немає", "0"):
+        return None
+    a, b = [x.strip() for x in s.replace("–", "-").split("-")]
+    return dt.time.fromisoformat(a.zfill(5)), dt.time.fromisoformat(b.zfill(5))
+
+
+def in_quiet(t, quiet):
+    if not quiet:
+        return False
+    a, b = quiet
+    x = t.time()
+    return (a <= x or x < b) if a > b else (a <= x < b)
+
+
 def read_config():
     cp = configparser.ConfigParser(inline_comment_prefixes=(";",))
     cp.optionxform = str
@@ -128,19 +160,23 @@ def read_config():
     token = os.environ.get("TG_TOKEN") or tg.get("token", "").strip()
     chats = os.environ.get("TG_CHAT_ID") or tg.get("chat_id", "")
     chats = [c.strip() for c in chats.split(",") if c.strip()]
-    interval = 5
-    if cp.has_section("налаштування"):
-        interval = max(1, cp["налаштування"].getint("інтервал_хв", 5))
+    st = cp["налаштування"] if cp.has_section("налаштування") else {}
+    cfg = {"token": token, "chats": chats,
+           "interval": max(1, int(st.get("інтервал_хв", 5) or 5)),
+           "lead": dt.timedelta(minutes=int(st.get("нагадувати_за_хв", 15) or 0)),
+           "quiet": parse_quiet(st.get("тиша", "22:00-08:00"))}
     addrs = []
     for sec in cp.sections():
-        if sec in ("telegram", "налаштування"):
+        if sec in ("telegram", "налаштування", "хмара"):
             continue
         s = cp[sec]
         need = ["дільниця", "населений_пункт", "вулиця", "будинок"]
         if not all(s.get(k, "").strip() for k in need):
             continue
-        addrs.append({"name": sec, **{k: s[k].strip() for k in need}})
-    return token, chats, interval, addrs
+        to = [c.strip() for c in s.get("кому", "").split(",") if c.strip()] or chats
+        addrs.append({"name": sec, "to": to, **{k: s[k].strip() for k in need}})
+    cfg["addrs"] = addrs
+    return cfg
 
 
 def load_state():
@@ -160,9 +196,9 @@ def save_state(st):
 
 # ---------------------------------------------------------------- Telegram
 def tg_send(token, chats, text):
-    if not token or not chats:
-        print("\n----- ПОВІДОМЛЕННЯ (Telegram не налаштовано) -----\n"
-              + text + "\n" + "-" * 50)
+    if DRY or not token or not chats:
+        print("\n----- ПОВІДОМЛЕННЯ" + (f" → {len(chats)} отрим." if chats else "")
+              + " -----\n" + text + "\n" + "-" * 50)
         return True
     ok = True
     for chat in chats:
@@ -176,13 +212,32 @@ def tg_send(token, chats, text):
     return ok
 
 
-def flush(token, chats, st):
-    """Надіслати накопичені повідомлення; невідправлені лишаються на потім."""
+def queue_msg(st, to, text, until=None, key=None):
+    """Додати повідомлення в чергу. key — нове з тим самим ключем замінює старе
+    (щоб за ніч не накопичилось 3 версії одного графіка)."""
+    pend = [p for p in st.get("pending", []) if isinstance(p, dict)]
+    if key:
+        pend = [p for p in pend if p.get("key") != key]
+    pend.append({"to": to, "text": text, "key": key,
+                 "until": until.isoformat() if until else None})
+    st["pending"] = pend[-100:]
+
+
+def flush(cfg, st):
+    """Надіслати чергу. У тихі години — тримаємо; прострочені нагадування викидаємо."""
+    now = now_kyiv()
+    pend = [p for p in st.get("pending", []) if isinstance(p, dict)
+            and not (p.get("until") and dt.datetime.fromisoformat(p["until"]) < now)]
+    if in_quiet(now, cfg["quiet"]):
+        st["pending"] = pend
+        if pend:
+            log(f"Тиха година: відкладено повідомлень {len(pend)}")
+        return
     left = []
-    for m in st.get("pending", []):
-        if left or not tg_send(token, chats, m):
-            left.append(m)
-    st["pending"] = left[-50:]
+    for p in pend:
+        if left or not tg_send(cfg["token"], p["to"], p["text"]):
+            left.append(p)
+    st["pending"] = left
 
 
 # ---------------------------------------------------------------- адреса → id
@@ -214,76 +269,137 @@ def time_slots():
     return _slots
 
 
-def gpv_schedule(queue_id, active):
-    """{ 'дд.мм': 'текст графіка' } для черги ГПВ."""
+def gpv_blocks(queue_id, active):
+    """Відключення черги як суцільні блоки: [[(початок, кінець, 'off'|'maybe'), ...], ...]
+    Час — справжні дати (київський час), тож блок може переходити через північ."""
     slots = time_slots()
-    out = {}
+    segs = []
     for sch in active:
-        day = local(sch["from"]) + dt.timedelta(hours=1)   # з запасом на 23:00/00:00
-        day_key = f"{day:%Y-%m-%d}"
-        kinds = {}
+        day = (local(sch["from"]) + dt.timedelta(hours=1)).date()
         for s in sch.get("series", []):
-            if s.get("outage_queue_id") == queue_id:
-                kinds[s["time_series_id"]] = s.get("type")
-        lines = []
-        cur = None
-        for sid in sorted(slots, key=lambda i: slots[i][0]):
-            k = kinds.get(sid)
+            if s.get("outage_queue_id") != queue_id or s["time_series_id"] not in slots:
+                continue
+            k = s.get("type")
             cat = ("off" if k in ("OFF", "SURE_OFF") else
                    "maybe" if k == "PROBABLY_OFF" else None)
-            start, end = slots[sid]
-            end = "24:00" if end == "00:00" else end
-            if cur and cur[0] == cat and cur[2] == start:
-                cur[2] = end
+            if not cat:
+                continue
+            a, z = slots[s["time_series_id"]]
+            sa = dt.datetime.combine(day, dt.time.fromisoformat(a), KYIV)
+            sz = dt.datetime.combine(day, dt.time.fromisoformat(z), KYIV)
+            if sz <= sa:
+                sz += dt.timedelta(days=1)
+            segs.append((sa, sz, cat))
+    segs.sort()
+    blocks = []
+    for s in segs:
+        if blocks and blocks[-1][-1][1] == s[0]:
+            if blocks[-1][-1][2] == s[2]:                     # той самий тип — подовжуємо
+                blocks[-1][-1] = (blocks[-1][-1][0], s[1], s[2])
             else:
-                if cur and cur[0]:
-                    lines.append(cur)
-                cur = [cat, start, end]
-        if cur and cur[0]:
-            lines.append(cur)
-        if lines:
-            # зводимо сусідні шматки «можливо + точно + можливо» в одне відключення
-            blocks = []
-            for seg in lines:
-                if blocks and blocks[-1][-1][2] == seg[1]:
-                    blocks[-1].append(seg)
-                else:
-                    blocks.append([seg])
-            rows = []
-            for b in blocks:
-                a, z = b[0][1], b[-1][2]
-                sure = [s for s in b if s[0] == "off"]
-                if not sure:
-                    rows.append(f"🟡 {a}–{z} (можливе відключення)")
-                elif len(b) == 1:
-                    rows.append(f"🔴 {a}–{z}")
-                else:
-                    rows.append(f"🔴 {a}–{z}  (точно без світла "
-                                f"{sure[0][1]}–{sure[-1][2]})")
-            sure_h = sum(_minutes(z) - _minutes(a) for c, a, z in lines if c == "off") / 60
-            all_h = sum(_minutes(z) - _minutes(a) for c, a, z in lines) / 60
-            text = "\n".join(rows)
-            text += (f"\nБез світла: {sure_h:g}–{all_h:g} год" if all_h != sure_h
-                     else f"\nБез світла: {sure_h:g} год")
+                blocks[-1].append(s)
         else:
-            text = "🟢 відключень не заплановано"
-        out[day_key] = text
-    return out
+            blocks.append([s])
+    return blocks
 
 
-def _minutes(hhmm):
-    h, m = hhmm.split(":")
-    return int(h) * 60 + int(m)
+def day_text(blocks, day):
+    """Текст графіка на один день (дата day) з блоків."""
+    d0 = dt.datetime.combine(day, dt.time(0), KYIV)
+    d1 = d0 + dt.timedelta(days=1)
+    rows, sure_m, all_m = [], 0, 0
+    for b in blocks:
+        part = [(max(a, d0), min(z, d1), c) for a, z, c in b if z > d0 and a < d1]
+        if not part:
+            continue
+        a, z = part[0][0], part[-1][1]
+        end = "24:00" if z == d1 else hm(z)
+        sure = [p for p in part if p[2] == "off"]
+        for p in part:
+            m = (p[1] - p[0]).total_seconds() / 60
+            all_m += m
+            sure_m += m if p[2] == "off" else 0
+        if not sure:
+            rows.append(f"🟡 {hm(a)}–{end} (можливе відключення)")
+        elif len(part) == 1:
+            rows.append(f"🔴 {hm(a)}–{end}")
+        else:
+            se = "24:00" if sure[-1][1] == d1 else hm(sure[-1][1])
+            rows.append(f"🔴 {hm(a)}–{end}  (точно без світла {hm(sure[0][0])}–{se})")
+    if not rows:
+        return "🟢 відключень не заплановано"
+    sh, ah = sure_m / 60, all_m / 60
+    tail = f"Без світла: {sh:g}–{ah:g} год" if ah != sh else f"Без світла: {sh:g} год"
+    return "\n".join(rows) + "\n" + tail
+
+
+def gpv_events(qname, blocks):
+    """Події для нагадувань: (ключ, час_події, крайній_строк, текст)."""
+    ev = []
+    for b in blocks:
+        first, last = b[0], b[-1]
+        sure = [s for s in b if s[2] == "off"]
+        back = (f"{hm(last[0])}–{hm(last[1])}" if last[2] == "maybe" and len(b) > 1
+                else hm(last[1]))
+        # --- вимкнення
+        if first[2] == "maybe" and len(b) > 1:
+            t, dl = first[0], first[1]
+            txt = (f"⚡ У наступні пів години ({hm(first[0])}–{hm(first[1])}) "
+                   f"за графіком мають вимкнути світло.")
+        elif not sure:
+            t, dl = first[0], first[0] + LATE_OK
+            txt = (f"🟡 З {hm(first[0])} до {hm(last[1])} за графіком можливе "
+                   f"відключення світла.")
+        else:
+            t, dl = first[0], first[0] + LATE_OK
+            txt = f"⚡ О {hm(first[0])} за графіком мають вимкнути світло."
+        if sure:
+            txt += f"\nПовернути мають орієнтовно о {back}. Гасіть комп'ютери 🖥"
+        ev.append((f"gpv-off|{t.isoformat()}", t, dl, txt + f"\n(ГПВ {qname})"))
+        # --- увімкнення
+        if not sure:
+            continue
+        if last[2] == "maybe" and len(b) > 1:
+            t, dl = last[0], last[1]
+            txt = (f"💡 У наступні пів години ({hm(last[0])}–{hm(last[1])}) "
+                   f"за графіком мають увімкнути світло")
+        else:
+            t, dl = last[1], last[1] + LATE_OK
+            txt = f"💡 О {hm(last[1])} за графіком мають увімкнути світло"
+        txt += ", але це не точно. Готуйте павербанки на зарядку 🔋"
+        ev.append((f"gpv-on|{t.isoformat()}", t, dl, txt + f"\n(ГПВ {qname})"))
+    return ev
+
+
+def repair_events(outages):
+    ev = []
+    for oid, o in outages.items():
+        s, f = local(o["start"]), local(o["finish"])
+        kind = {"PLAN": "планове відключення", "AVARIYA": "аварійне відключення"}.get(
+            o["type"], "відключення")
+        why = f" ({o['reason']})" if o["reason"] else ""
+        ev.append((f"rep-off|{oid}|{o['start']}", s, s + LATE_OK,
+                   f"🔧 О {hm(s)} почнеться {kind}{why}.\n"
+                   f"Має тривати до {fmt_dt(f)}. Гасіть комп'ютери 🖥"))
+        ev.append((f"rep-on|{oid}|{o['finish']}", f, f + LATE_OK,
+                   f"💡 О {hm(f)} має закінчитись {kind}, але це не точно. "
+                   f"Готуйте павербанки на зарядку 🔋"))
+    return ev
 
 
 # ---------------------------------------------------------------- перевірка адреси
-def check_address(a, ast, shared, first):
-    """Повертає список повідомлень; оновлює ast (стан цієї адреси)."""
+def check_address(a, ast, shared, first, lead):
+    """Повертає список (текст, діє_до | None, ключ | None); оновлює ast."""
     msgs = []
+
+    def say(text, until=None, key=None):
+        msgs.append((text, until, key))
+
     ast["ids"] = resolve(a, ast.get("ids", {}))
     ids = ast["ids"]
     head = f"📍 {a['name']}: {ids['title']}"
-    now = dt.datetime.now(dt.timezone.utc)
+    short = f"📍 {a['name']}"
+    now = now_kyiv()
 
     # --- 1. до яких черг належить будинок + чи увімкнено ГАВ/СГАВ
     qs = http(Q_API + f"addr/dom/{ids['house_id']}/outage-queue")
@@ -295,43 +411,53 @@ def check_address(a, ast, shared, first):
     old_q = ast.get("queues")
     if first or old_q is None:
         if queues:
-            msgs.append(head + "\nВаші черги: " + ", ".join(
+            say(head + "\nВаші черги: " + ", ".join(
                 f"{t} {v['name']}" for t, v in sorted(queues.items())))
         else:
-            msgs.append(head + "\n⚠️ Адреса відсутня в графіках черг.")
-    else:
-        if {t: v["name"] for t, v in queues.items()} != \
-           {t: v["name"] for t, v in old_q.items()}:
-            msgs.append(head + "\n🔄 Змінилась черга: " + ", ".join(
-                f"{t} {v['name']}" for t, v in sorted(queues.items())))
+            say(head + "\n⚠️ Адреса відсутня в графіках черг.")
+    elif {t: v["name"] for t, v in queues.items()} != \
+         {t: v["name"] for t, v in old_q.items()}:
+        say(head + "\n🔄 Змінилась черга: " + ", ".join(
+            f"{t} {v['name']}" for t, v in sorted(queues.items())))
     for t, v in queues.items():
         if t == "ГПВ":
             continue
         was = (old_q or {}).get(t, {}).get("on", False)
         if v["on"] and not was:
-            msgs.append(head + f"\n🚨 Застосовано {t}! Ваша черга {v['name']} — "
-                               "зараз під відключенням.")
+            say(short + f"\n🚨 Застосовано {t}! Ваша черга {v['name']} — "
+                        "зараз під відключенням.", key=f"gav|{a['name']}|{t}")
         elif was and not v["on"]:
-            msgs.append(head + f"\n✅ {t} черга {v['name']} — скасовано.")
+            say(short + f"\n✅ {t} черга {v['name']} — скасовано.",
+                key=f"gav|{a['name']}|{t}")
     ast["queues"] = queues
 
-    # --- 2. погодинний графік ГПВ на сьогодні/завтра
+    events = []
+    # --- 2. погодинний графік ГПВ
     if "ГПВ" in queues:
         q = queues["ГПВ"]
-        sched = gpv_schedule(q["id"], shared["active"])
+        blocks = gpv_blocks(q["id"], shared["active"])
+        days = sorted({(local(s["from"]) + dt.timedelta(hours=1)).date()
+                       for s in shared["active"]})
         old_s = ast.get("sched", {})
-        today = f"{dt.datetime.now(KYIV):%Y-%m-%d}"
-        for day, text in sorted(sched.items()):
-            if day < today or old_s.get(day) == text:
+        today = now.date()
+        new_s = {}
+        for d in days:
+            if d < today:
                 continue
-            d = dt.date.fromisoformat(day)
-            label = "сьогодні" if day == today else "завтра" \
-                if d == dt.date.fromisoformat(today) + dt.timedelta(days=1) else ""
-            verb = "оновлено" if day in old_s else "опубліковано"
-            msgs.append(head + f"\n📅 Графік ГПВ {q['name']} на {d:%d.%m} {label} "
-                               f"({verb}):\n{text}")
-        # тримаємо лише актуальні дні
-        ast["sched"] = {k: v for k, v in {**old_s, **sched}.items() if k >= today}
+            text = day_text(blocks, d)
+            new_s[d.isoformat()] = text
+            if old_s.get(d.isoformat()) == text:
+                continue
+            label = ("сьогодні" if d == today else
+                     "завтра" if d == today + dt.timedelta(days=1) else "")
+            verb = "оновлено" if d.isoformat() in old_s else "опубліковано"
+            say(short + f"\n📅 Графік ГПВ {q['name']} на {d:%d.%m} {label} "
+                        f"({verb}):\n{text}",
+                until=dt.datetime.combine(d + dt.timedelta(days=1), dt.time(0), KYIV),
+                key=f"sched|{a['name']}|{d.isoformat()}")
+        ast["sched"] = {k: v for k, v in {**old_s, **new_s}.items()
+                        if k >= today.isoformat()}
+        events += gpv_events(q["name"], blocks)
 
     # --- 3. ремонти та аварії (energy.mk.ua/vidklyuchennya)
     body = {"page": 1, "perPage": 100,
@@ -357,25 +483,41 @@ def check_address(a, ast, shared, first):
         when = f"з {fmt_dt(local(o['start']))} до {fmt_dt(local(o['finish']))}"
         reason = f"\nПричина: {o['reason']}" if o["reason"] else ""
         tag = "" if prev is None else " (змінено)"
-        msgs.append(head + f"\n{kind}{tag}\n{when}{reason}")
+        say(short + f"\n{kind}{tag}\n{when}{reason}", until=local(o["finish"]),
+            key=f"rep|{a['name']}|{oid}")
     for oid, o in old_o.items():
         if oid not in cur and utc(o["start"]) > now:
-            msgs.append(head + "\n✅ Знято з сайту (скасовано?): "
-                        f"{TYPE_NAMES.get(o['type'], o['type'])} "
-                        f"{fmt_dt(local(o['start']))}–{fmt_dt(local(o['finish']))}")
+            say(short + "\n✅ Знято з сайту (скасовано?): "
+                f"{TYPE_NAMES.get(o['type'], o['type'])} "
+                f"{fmt_dt(local(o['start']))}–{fmt_dt(local(o['finish']))}",
+                key=f"rep|{a['name']}|{oid}")
     ast["outages"] = cur
     if first and not cur:
-        msgs.append(head + "\nПланових ремонтів і аварій найближчим часом немає.")
+        say(head + "\nПланових ремонтів і аварій найближчим часом немає.")
+    events += repair_events(cur)
+
+    # --- 4. нагадування «скоро вимкнуть / увімкнуть»
+    done = ast.setdefault("reminded", {})
+    if lead:
+        for key, t, deadline, text in events:
+            if key in done or not (t - lead <= now < deadline):
+                continue
+            done[key] = deadline.isoformat()
+            if not first:               # при першому запуску — без нагадувань «на ходу»
+                say(short + "\n" + text, until=deadline)
+    for k in [k for k, v in done.items()
+              if dt.datetime.fromisoformat(v) < now - dt.timedelta(days=2)]:
+        del done[k]
     return msgs
 
 
 # ---------------------------------------------------------------- один прохід
 def run_once():
-    token, chats, interval, addrs = read_config()
+    cfg = read_config()
     st = load_state()
-    if not addrs:
+    if not cfg["addrs"]:
         log("Немає жодної заповненої адреси (addresses.ini / ADDRESSES).")
-        return interval
+        return cfg["interval"]
     st.setdefault("addr", {})
     errors = []
     try:
@@ -383,20 +525,21 @@ def run_once():
     except Exception as e:
         shared = {"active": []}
         errors.append(f"графік черг: {e}")
-    for a in addrs:
+    for a in cfg["addrs"]:
         ast = st["addr"].setdefault(a["name"], {})
         first = not ast.get("done_first")
         try:
-            msgs = check_address(a, ast, shared, first)
+            msgs = check_address(a, ast, shared, first, cfg["lead"])
             ast["done_first"] = True
             if first and msgs:
-                msgs[0] = "👋 Бот «Світло» стежить за адресою.\n" + msgs[0]
-            st.setdefault("pending", []).extend(msgs)
+                msgs[0] = ("👋 Бот «Світло» стежить за адресою.\n" + msgs[0][0],) \
+                          + msgs[0][1:]
+            for text, until, key in msgs:
+                queue_msg(st, a["to"], text, until, key)
             log(f"{a['name']}: ок, нових повідомлень {len(msgs)}")
         except LookupError as e:          # помилка в адресі — пишемо одразу
             if ast.get("bad_addr") != str(e):
-                st.setdefault("pending", []).append(
-                    f"❗ Адреса [{a['name']}] у config.ini: {e}")
+                queue_msg(st, cfg["chats"], f"❗ Адреса [{a['name']}]: {e}")
                 ast["bad_addr"] = str(e)
             log(f"{a['name']}: адресу не знайдено (подробиці — у Telegram)")
             continue
@@ -410,30 +553,35 @@ def run_once():
         st["fails"] = st.get("fails", 0) + 1
         log("ПОМИЛКА: " + " | ".join(errors))
         if st["fails"] == FAIL_ALERT_AFTER:
-            st.setdefault("pending", []).append(
-                "⚠️ Не вдається прочитати сайт Миколаївобленерго вже "
-                f"{FAIL_ALERT_AFTER} перевірки поспіль.\n" + "\n".join(errors)[:800])
+            queue_msg(st, cfg["chats"],
+                      "⚠️ Не вдається прочитати сайт Миколаївобленерго вже "
+                      f"{FAIL_ALERT_AFTER} перевірки поспіль.\n"
+                      + "\n".join(errors)[:800], key="fail")
     else:
         if st.get("fails", 0) >= FAIL_ALERT_AFTER:
-            st.setdefault("pending", []).append("✅ Сайт знову читається, стежу далі.")
+            queue_msg(st, cfg["chats"], "✅ Сайт знову читається, стежу далі.",
+                      key="fail")
         st["fails"] = 0
 
-    flush(token, chats, st)
+    flush(cfg, st)
     save_state(st)
-    return interval
+    return cfg["interval"]
 
 
 def main():
+    global DRY
     args = sys.argv[1:]
+    DRY = "--dry" in args
     if "--reset" in args:
         if os.path.exists(STATE):
             os.remove(STATE)
         print("Збережений стан очищено.")
         return
     if "--test" in args:
-        token, chats, _, _ = read_config()
-        ok = tg_send(token, chats, "✅ Тест: бот «Світло» на зв'язку.")
-        print("Надіслано." if ok and token else "Не надіслано — перевірте token/chat_id.")
+        cfg = read_config()
+        ok = tg_send(cfg["token"], cfg["chats"], "✅ Тест: бот «Світло» на зв'язку.")
+        print("Надіслано." if ok and cfg["token"] else
+              "Не надіслано — перевірте token/chat_id.")
         return
     if "--once" in args:
         run_once()
