@@ -174,7 +174,9 @@ def read_config():
         if not all(s.get(k, "").strip() for k in need):
             continue
         to = [c.strip() for c in s.get("кому", "").split(",") if c.strip()] or chats
-        addrs.append({"name": sec, "to": to, **{k: s[k].strip() for k in need}})
+        header = norm(s.get("заголовок", "так")) not in ("ні", "нi", "no", "0")
+        addrs.append({"name": sec, "to": to, "header": header,
+                      **{k: s[k].strip() for k in need}})
     cfg["addrs"] = addrs
     return cfg
 
@@ -397,8 +399,9 @@ def check_address(a, ast, shared, first, lead):
 
     ast["ids"] = resolve(a, ast.get("ids", {}))
     ids = ast["ids"]
-    head = f"📍 {a['name']}: {ids['title']}"
-    short = f"📍 {a['name']}"
+    # заголовок «📍 Назва» — можна вимкнути для адреси рядком «заголовок = ні»
+    head = f"📍 {a['name']}: {ids['title']}\n" if a["header"] else ""
+    short = f"📍 {a['name']}\n" if a["header"] else ""
     now = now_kyiv()
 
     # --- 1. до яких черг належить будинок + чи увімкнено ГАВ/СГАВ
@@ -411,23 +414,23 @@ def check_address(a, ast, shared, first, lead):
     old_q = ast.get("queues")
     if first or old_q is None:
         if queues:
-            say(head + "\nВаші черги: " + ", ".join(
+            say(head + "Ваші черги: " + ", ".join(
                 f"{t} {v['name']}" for t, v in sorted(queues.items())))
         else:
-            say(head + "\n⚠️ Адреса відсутня в графіках черг.")
+            say(head + "⚠️ Адреса відсутня в графіках черг.")
     elif {t: v["name"] for t, v in queues.items()} != \
          {t: v["name"] for t, v in old_q.items()}:
-        say(head + "\n🔄 Змінилась черга: " + ", ".join(
+        say(head + "🔄 Змінилась черга: " + ", ".join(
             f"{t} {v['name']}" for t, v in sorted(queues.items())))
     for t, v in queues.items():
         if t == "ГПВ":
             continue
         was = (old_q or {}).get(t, {}).get("on", False)
         if v["on"] and not was:
-            say(short + f"\n🚨 Застосовано {t}! Ваша черга {v['name']} — "
+            say(short + f"🚨 Застосовано {t}! Ваша черга {v['name']} — "
                         "зараз під відключенням.", key=f"gav|{a['name']}|{t}")
         elif was and not v["on"]:
-            say(short + f"\n✅ {t} черга {v['name']} — скасовано.",
+            say(short + f"✅ {t} черга {v['name']} — скасовано.",
                 key=f"gav|{a['name']}|{t}")
     ast["queues"] = queues
 
@@ -451,7 +454,7 @@ def check_address(a, ast, shared, first, lead):
             label = ("сьогодні" if d == today else
                      "завтра" if d == today + dt.timedelta(days=1) else "")
             verb = "оновлено" if d.isoformat() in old_s else "опубліковано"
-            say(short + f"\n📅 Графік ГПВ {q['name']} на {d:%d.%m} {label} "
+            say(short + f"📅 Графік ГПВ {q['name']} на {d:%d.%m} {label} "
                         f"({verb}):\n{text}",
                 until=dt.datetime.combine(d + dt.timedelta(days=1), dt.time(0), KYIV),
                 key=f"sched|{a['name']}|{d.isoformat()}")
@@ -483,17 +486,17 @@ def check_address(a, ast, shared, first, lead):
         when = f"з {fmt_dt(local(o['start']))} до {fmt_dt(local(o['finish']))}"
         reason = f"\nПричина: {o['reason']}" if o["reason"] else ""
         tag = "" if prev is None else " (змінено)"
-        say(short + f"\n{kind}{tag}\n{when}{reason}", until=local(o["finish"]),
+        say(short + f"{kind}{tag}\n{when}{reason}", until=local(o["finish"]),
             key=f"rep|{a['name']}|{oid}")
     for oid, o in old_o.items():
         if oid not in cur and utc(o["start"]) > now:
-            say(short + "\n✅ Знято з сайту (скасовано?): "
+            say(short + "✅ Знято з сайту (скасовано?): "
                 f"{TYPE_NAMES.get(o['type'], o['type'])} "
                 f"{fmt_dt(local(o['start']))}–{fmt_dt(local(o['finish']))}",
                 key=f"rep|{a['name']}|{oid}")
     ast["outages"] = cur
     if first and not cur:
-        say(head + "\nПланових ремонтів і аварій найближчим часом немає.")
+        say(head + "Планових ремонтів і аварій найближчим часом немає.")
     events += repair_events(cur)
 
     # --- 4. нагадування «скоро вимкнуть / увімкнуть»
@@ -504,7 +507,7 @@ def check_address(a, ast, shared, first, lead):
                 continue
             done[key] = deadline.isoformat()
             if not first:               # при першому запуску — без нагадувань «на ходу»
-                say(short + "\n" + text, until=deadline)
+                say(short + text, until=deadline)
     for k in [k for k, v in done.items()
               if dt.datetime.fromisoformat(v) < now - dt.timedelta(days=2)]:
         del done[k]
