@@ -719,7 +719,8 @@ def run_once():
             msgs = check_address(a, ast, shared, first, cfg["lead"])
             ast["done_first"] = True
             if first and msgs:
-                msgs[0] = ("👋 Бот «Світло» стежить за адресою.\n" + msgs[0][0],) \
+                what = "чергою" if a.get("qonly") else "адресою"
+                msgs[0] = (f"👋 Бот «Світло» стежить за {what}.\n" + msgs[0][0],) \
                           + msgs[0][1:]
             for text, until, key, alt in msgs:
                 queue_msg(st, a["to"], text, until, key, alt, a["quiet"])
