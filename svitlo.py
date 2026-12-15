@@ -171,12 +171,20 @@ def read_config():
             continue
         s = cp[sec]
         need = ["дільниця", "населений_пункт", "вулиця", "будинок"]
-        if not all(s.get(k, "").strip() for k in need):
+        # блок «лише черга»: черга = 4.1 (ГПВ), необов'язково гав = 3(Р), сгав = 2
+        qonly = {t: s[k].strip() for t, k in
+                 (("ГПВ", "черга"), ("ГАВ", "гав"), ("СГАВ", "сгав"))
+                 if s.get(k, "").strip()}
+        if not all(s.get(k, "").strip() for k in need) and not qonly:
             continue
         to = [c.strip() for c in s.get("кому", "").split(",") if c.strip()] or chats
         header = norm(s.get("заголовок", "так")) not in ("ні", "нi", "no", "0")
-        addrs.append({"name": sec, "to": to, "header": header,
-                      **{k: s[k].strip() for k in need}})
+        item = {"name": sec, "to": to, "header": header}
+        if all(s.get(k, "").strip() for k in need):
+            item.update({k: s[k].strip() for k in need})
+        else:
+            item["qonly"] = qonly
+        addrs.append(item)
     cfg["addrs"] = addrs
     return cfg
 
@@ -261,6 +269,25 @@ def resolve(a, cache):
     return {"key": key, "branch": fil["idfilial"], "house_id": dom["iddom"],
             "title": f"{ns['naznaspunkt'].strip()}, {st['nazstreet'].strip()}, "
                      f"{dom['nazdom'].strip()}"}
+
+
+QUEUE_TYPES = {"ГАВ": 1, "СГАВ": 2, "ГПВ": 3}
+
+
+def queues_by_name(wanted, shared):
+    """{'ГПВ': '4.1', 'ГАВ': '3(Р)'} -> такі самі дані, як для адреси."""
+    out = {}
+    for t, name in wanted.items():
+        tid = QUEUE_TYPES[t]
+        if tid not in shared.setdefault("types", {}):
+            shared["types"][tid] = http(Q_API + f"outage-queue/by-type/{tid}")
+        lst = [q for q in shared["types"][tid] if not q.get("deleted")]
+        q = next((q for q in lst if norm(q["name"]) == norm(name)), None)
+        if not q:
+            raise LookupError(f"Черга {t} «{name}» не знайдена. Є: "
+                              + ", ".join(x["name"] for x in lst))
+        out[t] = {"id": q["id"], "name": q["name"], "on": q.get("enabled") == 1}
+    return out
 
 
 # ---------------------------------------------------------------- графік ГПВ
@@ -384,57 +411,74 @@ def diff_rows(old, new, is_today, now_hm):
     return out
 
 
-def gpv_events(qname, blocks):
-    """Події для нагадувань: (ключ, час_події, крайній_строк, текст)."""
-    ev = []
+def outage_events(qname, blocks, outages):
+    """Нагадування «скоро вимкнуть / увімкнуть» по ВСІХ відключеннях разом:
+    графік ГПВ + ремонти зводяться в суцільні проміжки без світла, і бот
+    попереджає лише про справжній початок і справжній кінець такого проміжку.
+    Повертає [(ключ, час_події, крайній_строк, текст)]."""
+    iv = []   # (від, до, від_точно, до_точно, назва_початку)
     for b in blocks:
         first, last = b[0], b[-1]
         sure = [s for s in b if s[2] == "off"]
-        back = (f"{hm(last[0])}–{hm(last[1])}" if last[2] == "maybe" and len(b) > 1
-                else hm(last[1]))
-        # --- вимкнення
-        if first[2] == "maybe" and len(b) > 1:
-            t, dl = first[0], first[1]
-            txt = (f"⚡ У наступні пів години ({hm(first[0])}–{hm(first[1])}) "
-                   f"за графіком мають вимкнути світло.")
-        elif not sure:
-            t, dl = first[0], first[0] + LATE_OK
-            txt = (f"🟡 З {hm(first[0])} до {hm(last[1])} за графіком можливе "
-                   f"відключення світла.")
-        else:
-            t, dl = first[0], first[0] + LATE_OK
-            txt = f"⚡ О {hm(first[0])} за графіком мають вимкнути світло."
-        if sure:
-            txt += f"\nПовернути мають орієнтовно о {back}. Гасіть комп'ютери 🖥"
-        ev.append((f"gpv-off|{t.isoformat()}", t, dl, txt + f"\n(ГПВ {qname})"))
-        # --- увімкнення
         if not sure:
+            iv.append((first[0], last[1], None, None, "maybe"))
             continue
-        if last[2] == "maybe" and len(b) > 1:
-            t, dl = last[0], last[1]
-            txt = (f"💡 У наступні пів години ({hm(last[0])}–{hm(last[1])}) "
-                   f"за графіком мають увімкнути світло")
-        else:
-            t, dl = last[1], last[1] + LATE_OK
-            txt = f"💡 О {hm(last[1])} за графіком мають увімкнути світло"
-        txt += ", але це не точно. Готуйте павербанки на зарядку 🔋"
-        ev.append((f"gpv-on|{t.isoformat()}", t, dl, txt + f"\n(ГПВ {qname})"))
-    return ev
-
-
-def repair_events(outages):
-    ev = []
-    for oid, o in outages.items():
-        s, f = local(o["start"]), local(o["finish"])
+        a_sure = first[1] if first[2] == "maybe" else first[0]
+        z_sure = last[0] if last[2] == "maybe" else last[1]
+        iv.append((first[0], last[1], a_sure, z_sure, f"за графіком (ГПВ {qname})"))
+    for o in outages.values():
         kind = {"PLAN": "планове відключення", "AVARIYA": "аварійне відключення"}.get(
             o["type"], "відключення")
         why = f" ({o['reason']})" if o["reason"] else ""
-        ev.append((f"rep-off|{oid}|{o['start']}", s, s + LATE_OK,
-                   f"🔧 О {hm(s)} почнеться {kind}{why}.\n"
-                   f"Має тривати до {fmt_dt(f)}. Гасіть комп'ютери 🖥"))
-        ev.append((f"rep-on|{oid}|{o['finish']}", f, f + LATE_OK,
-                   f"💡 О {hm(f)} має закінчитись {kind}, але це не точно. "
-                   f"Готуйте павербанки на зарядку 🔋"))
+        s, f = local(o["start"]), local(o["finish"])
+        iv.append((s, f, s, f, f"{kind}{why}"))
+    iv.sort(key=lambda x: x[0])
+    groups = []
+    for x in iv:
+        if groups and x[0] <= groups[-1]["z"]:
+            g = groups[-1]
+            g["parts"].append(x)
+            if x[1] > g["z"]:
+                g["z"], g["z_sure"] = x[1], x[3]
+        else:
+            groups.append({"a": x[0], "z": x[1], "a_sure": x[2], "z_sure": x[3],
+                           "parts": [x]})
+    ev = []
+    for g in groups:
+        reasons = [p[4] for p in g["parts"]]
+        if all(r == "maybe" for r in reasons):          # лише «можливе» відключення
+            ev.append((f"off|{g['a'].isoformat()}", g["a"], g["a"] + LATE_OK,
+                       f"🟡 З {hm(g['a'])} до {hm(g['z'])} за графіком можливе "
+                       f"відключення світла."))
+            continue
+        a, z = g["a"], g["z"]
+        first_why = g["parts"][0][4]
+        a_s = g["a_sure"] if g["a_sure"] and g["a_sure"] != a else None
+        z_s = g["z_sure"] if g["z_sure"] and g["z_sure"] != z else None
+        back = f"{hm(z_s)}–{hm(z)}" if z_s else hm(z)
+        back_day = "" if z.date() == a.date() else f" ({z:%d.%m})"
+        why = ("за графіком" if first_why == "maybe" or first_why.startswith("за графіком")
+               else f"— {first_why}")
+        if a_s:
+            off = (f"⚡ У наступні пів години ({hm(a)}–{hm(a_s)}) мають вимкнути "
+                   f"світло {why}.")
+            dl = a_s
+        else:
+            off = f"⚡ О {hm(a)} мають вимкнути світло {why}."
+            dl = a + LATE_OK
+        others = [r for r in dict.fromkeys(reasons[1:]) if r != "maybe" and r != first_why]
+        if others:
+            off += "\nДалі також: " + "; ".join(others) + "."
+        off += f"\nПовернути мають орієнтовно о {back}{back_day}. Гасіть комп'ютери 🖥"
+        ev.append((f"off|{a.isoformat()}", a, dl, off))
+        if z_s:
+            on = f"💡 У наступні пів години ({hm(z_s)}–{hm(z)}) мають увімкнути світло"
+            t, dl = z_s, z
+        else:
+            on = f"💡 О {hm(z)} мають увімкнути світло"
+            t, dl = z, z + LATE_OK
+        on += ", але це не точно. Готуйте павербанки на зарядку 🔋"
+        ev.append((f"on|{t.isoformat()}", t, dl, on))
     return ev
 
 
@@ -446,24 +490,27 @@ def check_address(a, ast, shared, first, lead):
     def say(text, until=None, key=None, alt=None):
         msgs.append((text, until, key, alt))
 
-    ast["ids"] = resolve(a, ast.get("ids", {}))
-    ids = ast["ids"]
+    qonly = a.get("qonly")          # блок «лише черга», без адреси
+    if qonly:
+        queues = queues_by_name(qonly, shared)
+        ids = {"title": ", ".join(f"{t} {v['name']}" for t, v in sorted(queues.items()))}
+    else:
+        ast["ids"] = resolve(a, ast.get("ids", {}))
+        ids = ast["ids"]
+        # --- 1. до яких черг належить будинок + чи увімкнено ГАВ/СГАВ
+        queues = {}
+        for q in http(Q_API + f"addr/dom/{ids['house_id']}/outage-queue"):
+            queues[q["outageType"]["name"]] = {"id": q["outage"]["id"],
+                                               "name": q["outage"]["name"],
+                                               "on": q["outage"].get("enabled") == 1}
     # заголовок «📍 Назва» — можна вимкнути для адреси рядком «заголовок = ні»
     head = f"📍 {a['name']}: {ids['title']}\n" if a["header"] else ""
     short = f"📍 {a['name']}\n" if a["header"] else ""
     now = now_kyiv()
-
-    # --- 1. до яких черг належить будинок + чи увімкнено ГАВ/СГАВ
-    qs = http(Q_API + f"addr/dom/{ids['house_id']}/outage-queue")
-    queues = {}
-    for q in qs:
-        queues[q["outageType"]["name"]] = {"id": q["outage"]["id"],
-                                           "name": q["outage"]["name"],
-                                           "on": q["outage"].get("enabled") == 1}
     old_q = ast.get("queues")
     if first or old_q is None:
         if queues:
-            say(head + "Ваші черги: " + ", ".join(
+            say(head + ("Стежу за чергою: " if qonly else "Ваші черги: ") + ", ".join(
                 f"{t} {v['name']}" for t, v in sorted(queues.items())))
         else:
             say(head + "⚠️ Адреса відсутня в графіках черг.")
@@ -483,7 +530,7 @@ def check_address(a, ast, shared, first, lead):
                 key=f"gav|{a['name']}|{t}")
     ast["queues"] = queues
 
-    events = []
+    blocks, qname = [], ""
     # --- 2. погодинний графік ГПВ
     if "ГПВ" in queues:
         q = queues["ГПВ"]
@@ -527,14 +574,17 @@ def check_address(a, ast, shared, first, lead):
                 key=f"sched|{a['name']}|{k}", alt=short + f"{title}:\n{full}")
         ast["sched2"] = {k: v for k, v in {**old_s, **new_s}.items()
                          if k >= today.isoformat()}
-        events += gpv_events(q["name"], blocks)
+        qname = q["name"]
 
-    # --- 3. ремонти та аварії (energy.mk.ua/vidklyuchennya)
-    body = {"page": 1, "perPage": 100,
-            "from": int(now.timestamp()) - 12 * 3600,
-            "to": int(now.timestamp()) + REPAIR_DAYS_AHEAD * 86400,
-            "branch": ids["branch"], "house_id": ids["house_id"]}
-    data = http(R_API + "outage", body).get("data", [])
+    # --- 3. ремонти та аварії (energy.mk.ua/vidklyuchennya) — лише для адрес
+    if qonly:
+        data = []
+    else:
+        body = {"page": 1, "perPage": 100,
+                "from": int(now.timestamp()) - 12 * 3600,
+                "to": int(now.timestamp()) + REPAIR_DAYS_AHEAD * 86400,
+                "branch": ids["branch"], "house_id": ids["house_id"]}
+        data = http(R_API + "outage", body).get("data", [])
     cur = {}
     for o in data:
         if o.get("type") == "GAO":          # погодинні графіки вже є в п.2
@@ -573,9 +623,9 @@ def check_address(a, ast, shared, first, lead):
                 f"{fmt_dt(local(o['start']))}–{fmt_dt(local(o['finish']))}",
                 key=f"rep|{a['name']}|{oid}")
     ast["outages"] = cur
-    if first and not cur:
+    if first and not cur and not qonly:
         say(head + "Планових ремонтів і аварій найближчим часом немає.")
-    events += repair_events(cur)
+    events = outage_events(qname, blocks, cur)
 
     # --- 4. нагадування «скоро вимкнуть / увімкнуть»
     done = ast.setdefault("reminded", {})
